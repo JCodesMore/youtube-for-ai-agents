@@ -26,10 +26,6 @@ export function clipLink(input: string): string | null {
   return url && url.pathname.split('/').filter(Boolean)[0] === 'clip' ? url.href : null;
 }
 
-export function isClipLink(input: string): boolean {
-  return clipLink(input) !== null;
-}
-
 function tryUrl(input: string): URL | null {
   const withScheme = /^[a-z]+:\/\//i.test(input) ? input : `https://${input}`;
   try {

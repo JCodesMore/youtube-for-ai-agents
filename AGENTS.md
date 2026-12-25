@@ -4,7 +4,7 @@ An MCP server that gives AI agents YouTube: search, transcripts, video details, 
 
 ## Commands
 
-- `npm install`: dev dependencies (everything is a dev dependency; see below)
+- `npm run setup`: dev dependencies at the versions CI builds with (everything is a dev dependency; see below). Plain `npm install` pulls newer ones, and CI rejects the `dist/` they build.
 - `npm run build`: bundle `src/` into `dist/index.js`
 - `npm test`: unit tests (vitest), offline
 - `npm run smoke`: the built server over real MCP against live YouTube; `--media` adds clips, frames and audio, `--offline` only starts it

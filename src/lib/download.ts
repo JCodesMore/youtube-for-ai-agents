@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { requireBinary } from './binaries.js';
 import { runProcess } from './process.js';
+import { mapLimit } from './pool.js';
+import { debug } from './log.js';
 import { loadCookies } from './cookies.js';
 import { getConfig } from './user-config.js';
 import { proxyUrl } from './network.js';
@@ -71,6 +73,8 @@ export interface ClipsResult {
 
 const INFO_TIMEOUT_MS = 60_000;
 const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
+/** Clips or frames fetched at once. More gains little, and YouTube starts refusing requests. */
+const MEDIA_CONCURRENCY = 3;
 
 // --- Small helpers ---
 
@@ -205,10 +209,39 @@ async function ytdlp(args: string[], timeoutMs: number): Promise<string> {
 
 interface YtDlpInfo { title?: string; duration?: number }
 
-async function getInfo(url: string): Promise<{ title: string; durationSeconds: number }> {
-  const out = await ytdlp(['-J', '--skip-download', url], INFO_TIMEOUT_MS);
-  const info = JSON.parse(out) as YtDlpInfo;
-  return { title: info.title ?? 'video', durationSeconds: info.duration ?? 0 };
+interface Lookup {
+  title: string;
+  durationSeconds: number;
+  /** Download from this lookup, returning the path yt-dlp wrote. */
+  fetch: (args: string[]) => Promise<string>;
+}
+
+/**
+ * Look a video up once and download from that. Looking it up again for every clip takes several
+ * seconds each, and gives YouTube another chance to ask whether we're a bot.
+ */
+async function lookUp(url: string): Promise<Lookup> {
+  const json = await ytdlp(['-J', '--skip-download', url], INFO_TIMEOUT_MS);
+  const info = JSON.parse(json) as YtDlpInfo;
+  const download = async (source: string[], args: string[]) =>
+    lastLine(await ytdlp([...args, '--print', 'after_move:filepath', ...source], DOWNLOAD_TIMEOUT_MS));
+  const fetch = async (args: string[]) => {
+    // It holds signed stream links, and cookies when signed in: private, and gone after use.
+    const file = join(tmpdir(), `yt-info-${randomUUID().slice(0, 8)}.json`);
+    writeFileSync(file, json, { mode: 0o600 });
+    try {
+      return await download(['--load-info-json', file], args);
+    } catch (error) {
+      const message = (error as Error).message;
+      if (/timed out after/.test(message)) throw error;
+      // A stream link can go stale or be refused; a fresh lookup gets new ones.
+      debug(`download from the saved lookup failed, looking the video up again: ${message}`);
+      return await download([url], args);
+    } finally {
+      try { unlinkSync(file); } catch { /* already gone */ }
+    }
+  };
+  return { title: info.title ?? 'video', durationSeconds: info.duration ?? 0, fetch };
 }
 
 function lastLine(stdout: string): string {
@@ -374,7 +407,7 @@ export async function downloadVideo(videoId: string, options: DownloadOptions = 
   const url = `https://www.youtube.com/watch?v=${videoId}`;
 
   const audioOnly = type === 'audio';
-  const { title, durationSeconds } = await getInfo(url);
+  const { title, durationSeconds, fetch } = await lookUp(url);
   const maxMinutes = audioOnly ? config.download.maxAudioDurationMinutes : config.download.maxDurationMinutes;
   const warning = guard(title, durationSeconds, options.force, 'downloading', maxMinutes);
   if (warning) return warning;
@@ -395,8 +428,7 @@ export async function downloadVideo(videoId: string, options: DownloadOptions = 
 
   // Let yt-dlp choose the extension, then report the path it actually wrote.
   const template = target.replace(/\.[^.\\/]+$/, '') + '.%(ext)s';
-  const stdout = await ytdlp([...args, '-o', template, '--print', 'after_move:filepath', url], DOWNLOAD_TIMEOUT_MS);
-  const filePath = lastLine(stdout) || target;
+  const filePath = (await fetch([...args, '-o', template])) || target;
   const saved = audioOnly ? null : await probeMedia(filePath);
 
   return {
@@ -420,7 +452,7 @@ export async function createClips(
   const url = `https://www.youtube.com/watch?v=${videoId}`;
   const outputDir = resolve(options.outputDir ?? '.');
 
-  const { title, durationSeconds } = await getInfo(url);
+  const { title, durationSeconds, fetch } = await lookUp(url);
   const { planned, notes } = planClips(clips, durationSeconds);
 
   const total = planned.reduce((sum, c) => sum + (c.end - c.start), 0);
@@ -431,24 +463,22 @@ export async function createClips(
   const quality = options.quality ?? getConfig().download.defaultQuality;
   const safeName = sanitizeFilename(title);
   const fileLabels = uniqueNames(planned.map((c) => sanitizeFilename(c.label)));
-  const results: ClipResult[] = [];
 
-  for (const [i, clip] of planned.entries()) {
+  const results = await mapLimit(planned, MEDIA_CONCURRENCY, async (clip, i): Promise<ClipResult> => {
     const outputFile = join(outputDir, `${safeName} - ${fileLabels[i]}.mp4`);
     const tmp = join(tmpdir(), `yt-clip-${randomUUID().slice(0, 8)}.%(ext)s`);
     // Download only the requested range rather than the whole video.
     const args = ['-f', 'bv*+ba/b', '-S', formatSort(quality), '--merge-output-format', 'mp4', '--download-sections', `*${clip.start}-${clip.end}`];
     if (options.accurate) args.push('--force-keyframes-at-cuts');
-    const stdout = await ytdlp([...args, '-o', tmp, '--print', 'after_move:filepath', url], DOWNLOAD_TIMEOUT_MS);
-    const written = lastLine(stdout);
+    const written = await fetch([...args, '-o', tmp]);
     if (!written || !existsSync(written)) throw new Error(`Clip "${clip.label}" was not written`);
     if (existsSync(outputFile)) unlinkSync(outputFile);
     // Normalise timestamps so players start the clip at 0:00.
     await runFfmpeg(['-i', written, '-c', 'copy', '-avoid_negative_ts', 'make_zero', '-movflags', '+faststart', '-y', outputFile]);
     try { unlinkSync(written); } catch { /* already gone */ }
 
-    results.push({ label: clip.label, startTime: clip.startTime, endTime: clip.endTime, ...(await summarizeFile(outputFile)) });
-  }
+    return { label: clip.label, startTime: clip.startTime, endTime: clip.endTime, ...(await summarizeFile(outputFile)) };
+  });
 
   const result: ClipsResult = { clips: results };
   if (options.highlightReel && results.length >= 2) {
@@ -504,8 +534,9 @@ export interface Frame {
 const FRAME_TIMEOUT_MS = 60_000;
 
 /**
- * Grab still frames at the given times. First tries seeking straight into the stream (fast,
- * one yt-dlp call); if YouTube refuses direct access, downloads a two-second section per frame.
+ * Grab still frames at the given times. First tries seeking straight into the stream (fast, one
+ * yt-dlp call, a few frames at once). Frames that fail are tried once more on their own, then by
+ * downloading a two-second section each.
  */
 export async function extractFrames(videoId: string, times: number[], options: { height?: number; outputDir?: string } = {}): Promise<Frame[]> {
   const url = `https://www.youtube.com/watch?v=${videoId}`;
@@ -531,21 +562,28 @@ export async function extractFrames(videoId: string, times: number[], options: {
     }
   }
 
-  let firstError: unknown;
-  for (const [i, time] of times.entries()) {
-    const filePath = join(dir, `${videoId}-${i + 1}-at-${Math.floor(time)}s.jpg`);
-    // A file left by an earlier run must not pass for this run's frame.
-    try { unlinkSync(filePath); } catch { /* not there */ }
-    let ok = false;
-    if (stream) {
-      try {
-        await runFfmpeg([...proxyArgs, '-ss', String(time), '-i', stream, '-frames:v', '1', '-q:v', '3', '-y', filePath], FRAME_TIMEOUT_MS);
-        ok = existsSync(filePath);
-      } catch {
-        ok = false;
-      }
+  const wanted = times.map((time, i) => ({ time, filePath: join(dir, `${videoId}-${i + 1}-at-${Math.floor(time)}s.jpg`) }));
+  // A file left by an earlier run must not pass for this run's frame.
+  for (const { filePath } of wanted) try { unlinkSync(filePath); } catch { /* not there */ }
+
+  const fromStream = async (source: string, { time, filePath }: Frame): Promise<boolean> => {
+    try {
+      await runFfmpeg([...proxyArgs, '-ss', String(time), '-i', source, '-frames:v', '1', '-q:v', '3', '-y', filePath], FRAME_TIMEOUT_MS);
+      return existsSync(filePath);
+    } catch {
+      return false;
     }
-    if (!ok) {
+  };
+  const source = stream;
+  const grabbed = source ? await mapLimit(wanted, MEDIA_CONCURRENCY, (frame) => fromStream(source, frame)) : [];
+  // YouTube sometimes refuses one of several requests at once. If the stream served any frame it
+  // is good, so the ones it refused get a second try alone.
+  const retry = grabbed.some(Boolean) ? source : null;
+
+  let firstError: unknown;
+  for (const [i, frame] of wanted.entries()) {
+    const { time, filePath } = frame;
+    if (!grabbed[i] && !(retry && await fromStream(retry, frame))) {
       const tmp = join(tmpdir(), `yt-frame-${randomUUID().slice(0, 8)}.%(ext)s`);
       try {
         const written = lastLine(await ytdlp(['-f', select, '--download-sections', `*${time}-${time + 2}`, '-o', tmp, '--print', 'after_move:filepath', url], FRAME_TIMEOUT_MS));
@@ -559,7 +597,7 @@ export async function extractFrames(videoId: string, times: number[], options: {
         firstError ??= error;
       }
     }
-    if (existsSync(filePath)) frames.push({ time, filePath });
+    if (existsSync(filePath)) frames.push(frame);
   }
   // Nothing at all came back: the video itself is the problem (private, blocked, rate-limited),
   // so let the caller report why.

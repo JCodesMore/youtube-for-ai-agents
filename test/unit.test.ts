@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { clipLink, isClipLink, mixSeedVideo, parseChannelRef, parsePlaylistId, parseStartTime, parseVideoId } from '../src/lib/ids.js';
+import { clipLink, mixSeedVideo, parseChannelRef, parsePlaylistId, parseStartTime, parseVideoId } from '../src/lib/ids.js';
 import { ageSeconds, lockupViews, readLockup } from '../src/lib/innertube.js';
 import { chooseTrack, decodeEntities, originalAudioLanguage, tidyCaption, dropRollover, parseJson3, parseTranscriptPanel, sameLanguage, transcriptPanelParams } from '../src/lib/transcript.js';
 import { classify } from '../src/lib/errors.js';
 import { formatSort, parseTimestamp, sanitizeFilename } from '../src/lib/download.js';
-import { clock, estimateTokens } from '../src/tools/transcript.js';
+import { clock } from '../src/lib/clock.js';
+import { mapLimit } from '../src/lib/pool.js';
+import { estimateTokens } from '../src/tools/transcript.js';
 
 describe('parseVideoId accepts whatever people paste', () => {
   const id = 'dQw4w9WgXcQ';
@@ -39,8 +41,7 @@ describe('parseVideoId accepts whatever people paste', () => {
   });
 
   it('spots Clip links, which need YouTube to resolve', () => {
-    expect(isClipLink('https://www.youtube.com/clip/UgkxU2HSeGL_NvmDJ-nQJrlLwllwMDBdGZFs')).toBe(true);
-    expect(isClipLink(`https://youtu.be/${id}`)).toBe(false);
+    expect(clipLink(`https://youtu.be/${id}`)).toBeNull();
     expect(clipLink('(youtube.com/clip/UgkxU2HSeGL_NvmDJ-nQJrlLwllwMDBdGZFs).')).toBe('https://youtube.com/clip/UgkxU2HSeGL_NvmDJ-nQJrlLwllwMDBdGZFs');
   });
 
@@ -267,6 +268,34 @@ describe('errors are classified for agents', () => {
     ['getaddrinfo ENOTFOUND www.youtube.com', 'network'],
     ['something odd', 'unknown'],
   ])('%s -> %s', (message, kind) => expect(classify(new Error(message))).toBe(kind));
+});
+
+describe('mapLimit', () => {
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  it('keeps results in order and never runs more than the limit at once', async () => {
+    let running = 0;
+    let peak = 0;
+    const out = await mapLimit([30, 5, 15, 1], 2, async (ms, i) => {
+      peak = Math.max(peak, ++running);
+      await wait(ms);
+      running--;
+      return i;
+    });
+    expect(out).toEqual([0, 1, 2, 3]);
+    expect(peak).toBe(2);
+  });
+  it('after a failure, starts nothing new and throws only once the running ones are done', async () => {
+    const started: number[] = [];
+    const finished: number[] = [];
+    await expect(mapLimit([0, 1, 2, 3], 2, async (n) => {
+      started.push(n);
+      if (n === 0) throw new Error('first failed');
+      await wait(20);
+      finished.push(n);
+    })).rejects.toThrow('first failed');
+    expect(started).toEqual([0, 1]);
+    expect(finished).toEqual([1]);
+  });
 });
 
 describe('media helpers', () => {
