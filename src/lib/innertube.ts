@@ -3,6 +3,7 @@ import { loadCookies } from './cookies.js';
 import { getConfig } from './user-config.js';
 import { clipLink, mixSeedVideo, parseChannelRef, parsePlaylistId, parseVideoId } from './ids.js';
 import { YouTubeToolError, classify } from './errors.js';
+import { clock } from './clock.js';
 import { debug } from './log.js';
 
 // youtubei.js prints parser warnings whenever YouTube adds a field it doesn't know yet.
@@ -42,11 +43,6 @@ export function getInstance(): Promise<{ yt: Innertube; mode: SearchMode }> {
   }
   return pending;
 }
-
-export function resetInstance(): void {
-  pending = null;
-}
-
 
 // --- Lockup view (YouTube's newer card format, used for channel tabs and some search results) ---
 
@@ -406,7 +402,7 @@ export async function getVideoInfo(videoId: string): Promise<VideoInfo> {
   const likeCount = info.basic_info.like_count;
   const likes = likeCount !== undefined && Number.isFinite(likeCount) ? likeCount.toLocaleString() : String(likeButton?.short_like_count ?? '');
   const tags: string[] = info.basic_info.tags?.length ? info.basic_info.tags : ((info.basic_info as any).keywords ?? []);
-  const duration = info.basic_info.duration ? formatDuration(info.basic_info.duration) : '';
+  const duration = info.basic_info.duration ? clock(info.basic_info.duration) : '';
   const live = info.basic_info.is_live ?? false;
   const upcoming = info.basic_info.is_upcoming ?? false;
   // YouTube answers this client "The page needs to be reloaded" for most videos while still sending
@@ -442,16 +438,6 @@ export async function getVideoInfo(videoId: string): Promise<VideoInfo> {
     isUpcoming: info.basic_info.is_upcoming ?? false,
     chapters,
   };
-}
-
-function formatDuration(seconds: number): string {
-  const h = Math.floor(seconds / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  const s = seconds % 60;
-  if (h > 0) {
-    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-  }
-  return `${m}:${String(s).padStart(2, '0')}`;
 }
 
 // --- Channel Info ---

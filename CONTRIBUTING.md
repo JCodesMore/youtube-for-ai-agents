@@ -22,9 +22,11 @@ Needs [Node.js](https://nodejs.org/) 22+.
 ```bash
 git clone https://github.com/YOUR-USERNAME/youtube-for-ai-agents.git
 cd youtube-for-ai-agents
-npm install
+npm run setup
 npm run check
 ```
+
+Use `npm run setup`, not `npm install`: it installs the exact versions CI builds with, so your `dist/` matches CI's.
 
 Try your change in a real agent:
 

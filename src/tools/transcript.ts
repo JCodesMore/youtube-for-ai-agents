@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { getTranscript, cleanTranscriptText, type TranscriptSegment } from '../lib/transcript.js';
 import { parseStartTime } from '../lib/ids.js';
 import { resolveVideoId } from '../lib/innertube.js';
+import { clock } from '../lib/clock.js';
 import { getConfig } from '../lib/user-config.js';
 import { DEFAULTS } from '../config.js';
 
@@ -44,18 +45,10 @@ export const transcriptInputSchema = {
 interface TranscriptArgs {
   videoId: string;
   language?: string;
-  format?: TranscriptFormat | 'both';
+  format?: TranscriptFormat;
   startTime?: number;
   endTime?: number;
   maxSegments?: number;
-}
-
-export function clock(seconds: number): string {
-  const s = Math.floor(seconds);
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const sec = String(s % 60).padStart(2, '0');
-  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
 }
 
 function render(segments: TranscriptSegment[], format: TranscriptFormat, cleanup: boolean): string {
@@ -103,7 +96,7 @@ export async function handleTranscript(args: TranscriptArgs) {
   const inRange = segments;
   segments = segments.slice(0, cap);
 
-  const format: TranscriptFormat = args.format === 'both' || args.format === undefined ? 'timestamped' : args.format;
+  const format = args.format ?? 'timestamped';
   const { text, count } = fit(segments, format, config.transcript.cleanupEnabled);
   // Cut by the page budget or by maxSegments, the rest is still there to read.
   const truncated = count < inRange.length;

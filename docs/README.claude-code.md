@@ -46,7 +46,7 @@ claude plugin uninstall youtube@jcodesmore-plugins
 ```bash
 git clone https://github.com/JCodesMore/youtube-for-ai-agents.git
 cd youtube-for-ai-agents
-npm install
+npm run setup
 npm run build
 claude --plugin-dir .
 ```

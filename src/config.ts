@@ -28,9 +28,6 @@ export const DEFAULTS = {
 
   auth: {
     cookieFilename: 'cookies.json',
-    cdpPort: 9222,
-    cdpHost: '127.0.0.1',
-    profileDir: '.youtube/chrome-profile',
     requiredCookies: [
       'SID', 'HSID', 'SSID', 'APISID', 'SAPISID',
       '__Secure-1PSID', '__Secure-3PSID',
@@ -96,9 +93,6 @@ export type ResolvedConfig = {
   };
   auth: {
     cookieFilename: string;
-    cdpPort: number;
-    cdpHost: string;
-    profileDir: string;
     requiredCookies: readonly string[];
   };
   innertube: {

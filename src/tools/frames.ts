@@ -3,7 +3,7 @@ import { readFileSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { extractFrames, parseTimestamp } from '../lib/download.js';
 import { getDurationSeconds, resolveVideoId } from '../lib/innertube.js';
-import { clock } from './transcript.js';
+import { clock } from '../lib/clock.js';
 import { YouTubeToolError } from '../lib/errors.js';
 
 const MAX_FRAMES = 10;
