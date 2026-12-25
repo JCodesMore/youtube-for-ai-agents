@@ -73,8 +73,13 @@ export interface ClipsResult {
 
 const INFO_TIMEOUT_MS = 60_000;
 const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
-/** Clips or frames fetched at once. More gains little, and YouTube starts refusing requests. */
+/** Clips or frames fetched at once. */
 const MEDIA_CONCURRENCY = 3;
+/**
+ * Tries before giving up on a stream. YouTube hands out some links that answer 403 from the start
+ * and never recover (about one lookup in four, Dec 2026), while the next lookup's usually work.
+ */
+const STREAM_ATTEMPTS = 3;
 
 // --- Small helpers ---
 
@@ -230,13 +235,15 @@ async function lookUp(url: string): Promise<Lookup> {
     const file = join(tmpdir(), `yt-info-${randomUUID().slice(0, 8)}.json`);
     writeFileSync(file, json, { mode: 0o600 });
     try {
-      return await download(['--load-info-json', file], args);
-    } catch (error) {
-      const message = (error as Error).message;
-      if (/timed out after/.test(message)) throw error;
-      // A stream link can go stale or be refused; a fresh lookup gets new ones.
-      debug(`download from the saved lookup failed, looking the video up again: ${message}`);
-      return await download([url], args);
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return await download(attempt === 1 ? ['--load-info-json', file] : [url], args);
+        } catch (error) {
+          const message = (error as Error).message;
+          if (attempt === STREAM_ATTEMPTS || /timed out after/.test(message)) throw error;
+          debug(`download attempt ${attempt} failed, looking the video up again: ${message}`);
+        }
+      }
     } finally {
       try { unlinkSync(file); } catch { /* already gone */ }
     }
@@ -535,8 +542,8 @@ const FRAME_TIMEOUT_MS = 60_000;
 
 /**
  * Grab still frames at the given times. First tries seeking straight into the stream (fast, one
- * yt-dlp call, a few frames at once). Frames that fail are tried once more on their own, then by
- * downloading a two-second section each.
+ * yt-dlp call, a few frames at once), with a fresh link for any frame the last one refused. If
+ * YouTube refuses direct access altogether, downloads a two-second section per frame.
  */
 export async function extractFrames(videoId: string, times: number[], options: { height?: number; outputDir?: string } = {}): Promise<Frame[]> {
   const url = `https://www.youtube.com/watch?v=${videoId}`;
@@ -553,37 +560,33 @@ export async function extractFrames(videoId: string, times: number[], options: {
   const directOk = !proxy || /^http:\/\//i.test(proxy);
   const proxyArgs = proxy && directOk ? ['-http_proxy', proxy] : [];
 
-  let stream: string | null = null;
-  if (directOk) {
-    try {
-      stream = lastLine(await ytdlp(['-f', select, '-g', url], INFO_TIMEOUT_MS)) || null;
-    } catch {
-      stream = null;
-    }
-  }
-
   const wanted = times.map((time, i) => ({ time, filePath: join(dir, `${videoId}-${i + 1}-at-${Math.floor(time)}s.jpg`) }));
   // A file left by an earlier run must not pass for this run's frame.
   for (const { filePath } of wanted) try { unlinkSync(filePath); } catch { /* not there */ }
 
-  const fromStream = async (source: string, { time, filePath }: Frame): Promise<boolean> => {
+  /** Whether the stream answered; it may still have no frame at that time. */
+  const fromStream = async (stream: string, { time, filePath }: Frame): Promise<boolean> => {
     try {
-      await runFfmpeg([...proxyArgs, '-ss', String(time), '-i', source, '-frames:v', '1', '-q:v', '3', '-y', filePath], FRAME_TIMEOUT_MS);
-      return existsSync(filePath);
-    } catch {
+      await runFfmpeg([...proxyArgs, '-ss', String(time), '-i', stream, '-frames:v', '1', '-q:v', '3', '-y', filePath], FRAME_TIMEOUT_MS);
+      return true;
+    } catch (error) {
+      debug(`frame at ${time}s: ${(error as Error).message}`);
+      try { unlinkSync(filePath); } catch { /* nothing half-written */ }
       return false;
     }
   };
-  const source = stream;
-  const grabbed = source ? await mapLimit(wanted, MEDIA_CONCURRENCY, (frame) => fromStream(source, frame)) : [];
-  // YouTube sometimes refuses one of several requests at once. If the stream served any frame it
-  // is good, so the ones it refused get a second try alone.
-  const retry = grabbed.some(Boolean) ? source : null;
+  let refused: Frame[] = directOk ? wanted : [];
+  for (let attempt = 1; attempt <= STREAM_ATTEMPTS && refused.length; attempt++) {
+    const stream = await ytdlp(['-f', select, '-g', url], INFO_TIMEOUT_MS).then(lastLine, () => '');
+    if (!stream) break;
+    const answered = await mapLimit(refused, MEDIA_CONCURRENCY, (frame) => fromStream(stream, frame));
+    refused = refused.filter((_, n) => !answered[n]);
+  }
 
   let firstError: unknown;
-  for (const [i, frame] of wanted.entries()) {
+  for (const frame of wanted) {
     const { time, filePath } = frame;
-    if (!grabbed[i] && !(retry && await fromStream(retry, frame))) {
+    if (!existsSync(filePath)) {
       const tmp = join(tmpdir(), `yt-frame-${randomUUID().slice(0, 8)}.%(ext)s`);
       try {
         const written = lastLine(await ytdlp(['-f', select, '--download-sections', `*${time}-${time + 2}`, '-o', tmp, '--print', 'after_move:filepath', url], FRAME_TIMEOUT_MS));

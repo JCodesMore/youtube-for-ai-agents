@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `youtube_clip` and `youtube_download` look a video up once instead of again for every file, and clips are cut up to three at a time. Several clips take about half as long, and YouTube has fewer chances to ask whether you're a bot.
 - `youtube_get_frames` fetches up to three frames at a time, so several frames come back in a few seconds.
 
+### Fixed
+- Clips, downloads and frames no longer fail or crawl when YouTube hands out a dead stream link (HTTP 403), which it did for about one lookup in four in testing. They get a fresh link and carry on.
+
 ## [0.3.5] - 2026-11-27
 
 ### Changed
